@@ -17,6 +17,7 @@
  * under the License.
  */
 
+use super::scheduler::Retry;
 use super::*;
 use maka_agent_state::{SessionQuiescenceGuard, unarchived_descendants_in_tx};
 use maka_event_log::{
@@ -26,7 +27,189 @@ use maka_event_log::{
     writeback::{Notification, Prepared, Statement},
 };
 use maka_plugin_core::operation::RecoveryRef;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use tokio::time::Instant;
+
+enum RetirementFailure {
+    Retryable(String),
+    Permanent(String),
+}
+
+impl RetirementFailure {
+    fn retryable(error: impl ToString) -> Self {
+        Self::Retryable(error.to_string())
+    }
+
+    fn permanent(error: impl ToString) -> Self {
+        Self::Permanent(error.to_string())
+    }
+
+    fn store_is_retryable(error: &StoreError) -> bool {
+        matches!(Self::classify(error), Self::Retryable(_))
+    }
+
+    fn classify(error: &StoreError) -> Self {
+        match Self::leaf(error) {
+            StoreError::WriterBusy
+            | StoreError::SessionBusy
+            | StoreError::ConnectionClosed
+            | StoreError::CommitUnknown(_)
+            | StoreError::OperationUnknown
+            | StoreError::Io(_) => Self::retryable(error),
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::DatabaseLocked
+                        | rusqlite::ErrorCode::OperationInterrupted
+                        | rusqlite::ErrorCode::SystemIoFailure
+                        | rusqlite::ErrorCode::DiskFull
+                        | rusqlite::ErrorCode::CannotOpen
+                ) =>
+            {
+                Self::retryable(error)
+            }
+            _ => Self::permanent(error),
+        }
+    }
+
+    fn leaf(error: &StoreError) -> &StoreError {
+        match error {
+            StoreError::Shared(inner)
+            | StoreError::StatementRejected { cause: inner, .. }
+            | StoreError::RollbackFailed { cause: inner, .. }
+            | StoreError::CompletionUnresolved { cause: inner } => Self::leaf(inner),
+            error => error,
+        }
+    }
+}
+
+impl From<StoreError> for RetirementFailure {
+    fn from(error: StoreError) -> Self {
+        Self::classify(&error)
+    }
+}
+
+fn log_vanished_fence(session: &str, error: &StoreError) {
+    tracing::warn!(%session, %error, "Session retirement fence disappeared");
+}
+
+/// Coalesces retirement work per Session. A request that arrives while a task
+/// owns the slot only marks it for another pass and wakes the task; the owner
+/// observes that mark before releasing the slot, so the request cannot be
+/// dropped in the gap between the task finishing and its slot being removed.
+#[derive(Default)]
+pub(super) struct RetirementSlots {
+    slots: std::sync::Mutex<BTreeMap<String, RetirementSlot>>,
+}
+
+struct RetirementSlot {
+    token: Arc<()>,
+    wake: Arc<tokio::sync::Notify>,
+    rerun: bool,
+}
+
+struct Reservation {
+    token: Arc<()>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SlotSettlement {
+    Released,
+    Rerun,
+    Superseded,
+}
+
+impl RetirementSlots {
+    fn reserve(&self, session: &str) -> Option<Reservation> {
+        let mut slots = self.lock();
+        match slots.get_mut(session) {
+            Some(slot) => {
+                slot.rerun = true;
+                slot.wake.notify_one();
+                None
+            }
+            None => {
+                let token = Arc::new(());
+                let wake = Arc::new(tokio::sync::Notify::new());
+                slots.insert(
+                    session.to_owned(),
+                    RetirementSlot {
+                        token: token.clone(),
+                        wake: wake.clone(),
+                        rerun: false,
+                    },
+                );
+                Some(Reservation { token, wake })
+            }
+        }
+    }
+
+    fn settle(&self, session: &str, token: &Arc<()>) -> SlotSettlement {
+        let mut slots = self.lock();
+        match slots.get_mut(session) {
+            Some(slot) if Arc::ptr_eq(&slot.token, token) => {
+                if slot.rerun {
+                    slot.rerun = false;
+                    SlotSettlement::Rerun
+                } else {
+                    slots.remove(session);
+                    SlotSettlement::Released
+                }
+            }
+            _ => SlotSettlement::Superseded,
+        }
+    }
+
+    fn release(&self, session: &str, token: &Arc<()>) {
+        let mut slots = self.lock();
+        if slots
+            .get(session)
+            .is_some_and(|slot| Arc::ptr_eq(&slot.token, token))
+        {
+            slots.remove(session);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, RetirementSlot>> {
+        self.slots.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+struct InFlightRetirement {
+    owner: Arc<Owner>,
+    session: String,
+    token: Arc<()>,
+    wake: Arc<tokio::sync::Notify>,
+    armed: bool,
+}
+
+impl InFlightRetirement {
+    fn settle(&mut self) -> bool {
+        match self
+            .owner
+            .retirements_in_flight
+            .settle(&self.session, &self.token)
+        {
+            SlotSettlement::Rerun => true,
+            SlotSettlement::Released | SlotSettlement::Superseded => {
+                self.armed = false;
+                false
+            }
+        }
+    }
+}
+
+impl Drop for InFlightRetirement {
+    fn drop(&mut self) {
+        if self.armed {
+            self.owner
+                .retirements_in_flight
+                .release(&self.session, &self.token);
+        }
+    }
+}
 
 impl Owner {
     pub async fn change_session(
@@ -229,120 +412,270 @@ impl Owner {
     }
 
     fn finish_removed_session(self: &Arc<Self>, session: String, runtime: &tokio::runtime::Handle) {
+        let Some(reservation) = self.retirements_in_flight.reserve(&session) else {
+            return;
+        };
         let owner = self.clone();
-        self.workers.spawn_on(async move {
-            if let Err(error) = owner.finish_removed_session_inner(&session).await {
-                tracing::error!(%session, %error, "Original session retirement remains unsettled");
-            }
-        }, runtime);
+        let mut in_flight = InFlightRetirement {
+            owner: owner.clone(),
+            session: session.clone(),
+            token: reservation.token,
+            wake: reservation.wake,
+            armed: true,
+        };
+        self.producers.spawn_on(
+            async move {
+                let mut reported = false;
+                let mut retry = None;
+                loop {
+                    if owner.stop.is_cancelled() {
+                        return;
+                    }
+                    match owner
+                        .finish_removed_session_inner(&session, &in_flight.wake)
+                        .await
+                    {
+                        Ok(()) => {
+                            if !in_flight.settle() {
+                                return;
+                            }
+                            reported = false;
+                            retry = None;
+                        }
+                        Err(RetirementFailure::Permanent(error)) => {
+                            tracing::error!(%session, %error, "Session retirement cannot settle");
+                            if !in_flight.settle() {
+                                return;
+                            }
+                            reported = false;
+                            retry = None;
+                        }
+                        Err(RetirementFailure::Retryable(error)) => {
+                            if reported {
+                                tracing::debug!(
+                                    %session,
+                                    %error,
+                                    "Session retirement remains unsettled; retrying"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    %session,
+                                    %error,
+                                    "Session retirement remains unsettled; retrying"
+                                );
+                                reported = true;
+                            }
+                            let next = Retry::after_failure(retry, Instant::now());
+                            retry = Some(next);
+                            tokio::select! {
+                                _ = owner.stop.cancelled() => return,
+                                _ = tokio::time::sleep_until(next.at()) => {}
+                            }
+                        }
+                    }
+                }
+            },
+            runtime,
+        );
     }
-    async fn finish_removed_session_inner(&self, session: &str) -> Result<(), String> {
-        let mut changed = self
-            .store
-            .subscribe_session(session)
-            .map_err(|error| error.to_string())?;
+    async fn finish_removed_session_inner(
+        &self,
+        session: &str,
+        wake: &tokio::sync::Notify,
+    ) -> Result<(), RetirementFailure> {
+        let mut changed = self.store.subscribe_session(session)?;
         let guard = self
             .durable
-            .quiescence_guard(self.run_owner(), session.into())
-            .map_err(|error| error.to_string())?;
+            .quiescence_guard(self.run_owner(), session.into())?;
         loop {
             changed.borrow_and_update();
             if self.stop.is_cancelled() {
                 return Ok(());
             }
-            match self
-                .store
-                .session_retirement(session)
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                Some(SessionRetirement::Removed) => {
-                    self.retire_goal(session).await?;
+            match self.store.session_retirement(session).await {
+                Ok(Some(SessionRetirement::Removed)) => {
+                    // Goal retirement reports String errors and is idempotent;
+                    // retry rather than guess at a permanence it cannot name.
+                    self.retire_goal(session)
+                        .await
+                        .map_err(RetirementFailure::retryable)?;
                     return Ok(());
                 }
-                None => return Ok(()),
-                Some(SessionRetirement::Removing) => {}
-                _ => return Err("agent_session_retirement_changed".into()),
+                Ok(None) => return Ok(()),
+                Ok(Some(SessionRetirement::Removing)) => {}
+                Ok(Some(_)) => {
+                    return Err(RetirementFailure::permanent(
+                        "agent_session_retirement_changed",
+                    ));
+                }
+                Err(StoreError::SessionNotFound | StoreError::SessionRetired) => {
+                    // RootStore gates the fence on a visible Session creation.
+                    // Leave an unreadable fence for the next recovery pass and
+                    // make the invariant violation observable.
+                    tracing::warn!(%session, "Session retirement has no visible session");
+                    return Ok(());
+                }
+                Err(error) => return Err(RetirementFailure::from(error)),
             }
-            if guard
-                .observe()
-                .await
-                .map_err(|error| error.to_string())?
-                .is_quiescent()
-            {
+            if guard.observe().await?.is_quiescent() {
                 tokio::select! {
                     _ = self.stop.cancelled() => return Ok(()),
-                    result = self.store.wait_session_retirement_work(session) => result.map_err(|error| error.to_string())?,
+                    _ = wake.notified() => continue,
+                    result = self.store.wait_session_retirement_work(session) => {
+                        match result {
+                            Ok(()) => {}
+                            Err(error) if matches!(
+                                error,
+                                StoreError::SessionNotFound
+                                    | StoreError::SessionRetired
+                                    | StoreError::InvalidTransition(_)
+                            ) => {
+                                log_vanished_fence(session, &error);
+                                return Ok(());
+                            }
+                            Err(error) => return Err(RetirementFailure::from(error)),
+                        }
+                    }
                 }
-                if !guard
-                    .observe()
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .is_quiescent()
-                {
+                if !guard.observe().await?.is_quiescent() {
                     continue;
                 }
-                if self
-                    .store
-                    .session_retirement_ready(session)
-                    .await
-                    .map_err(|error| error.to_string())?
-                {
+                let ready = match self.store.session_retirement_ready(session).await {
+                    Ok(ready) => ready,
+                    Err(error)
+                        if matches!(
+                            error,
+                            StoreError::SessionNotFound | StoreError::SessionRetired
+                        ) =>
+                    {
+                        log_vanished_fence(session, &error);
+                        return Ok(());
+                    }
+                    Err(error) => return Err(RetirementFailure::from(error)),
+                };
+                if ready {
+                    // External executor cleanup also reports String errors and
+                    // is idempotent, so an unclassified failure is transient.
                     self.executors
                         .remove_sessions(&[session.to_owned()])
-                        .await?;
-                    self.retire_goal(session).await?;
-                    self.durable
+                        .await
+                        .map_err(RetirementFailure::retryable)?;
+                    self.retire_goal(session)
+                        .await
+                        .map_err(RetirementFailure::retryable)?;
+                    match self
+                        .durable
                         .release_removed_session(self.run_owner(), session.to_owned())
                         .await
-                        .map_err(|error| error.to_string())?;
+                    {
+                        Ok(()) => {}
+                        Err(error)
+                            if matches!(
+                                error,
+                                StoreError::SessionNotFound | StoreError::SessionRetired
+                            ) =>
+                        {
+                            log_vanished_fence(session, &error);
+                            return Ok(());
+                        }
+                        Err(error) => return Err(RetirementFailure::from(error)),
+                    }
                     match self.store.finish_session_retirement(session).await {
                         Ok(SessionRetirement::Removed) => return Ok(()),
-                        Ok(SessionRetirement::Removing) | Err(StoreError::SessionBusy) => {}
-                        Ok(_) => return Err("agent_session_retirement_changed".into()),
-                        Err(error) => return Err(error.to_string()),
+                        Ok(SessionRetirement::Removing) => {}
+                        Err(error @ StoreError::SessionBusy) => {
+                            return Err(RetirementFailure::from(error));
+                        }
+                        Ok(_) => {
+                            return Err(RetirementFailure::permanent(
+                                "agent_session_retirement_changed",
+                            ));
+                        }
+                        Err(error)
+                            if matches!(
+                                error,
+                                StoreError::SessionNotFound | StoreError::SessionRetired
+                            ) =>
+                        {
+                            log_vanished_fence(session, &error);
+                            return Ok(());
+                        }
+                        Err(error) => return Err(RetirementFailure::from(error)),
                     }
                 }
             }
             tokio::select! {
                 _ = self.stop.cancelled() => return Ok(()),
-                result = changed.changed() => result.map_err(|error| error.to_string())?,
+                _ = wake.notified() => {}
+                result = changed.changed() => result.map_err(RetirementFailure::retryable)?,
             }
         }
     }
+    /// Recovery runs on `producers`, not `workers`, so an unavailable store cannot
+    /// delay idle retirement or Host shutdown; the durable fence survives either way.
     pub(super) fn recover_removed_sessions(self: &Arc<Self>) {
         let owner = self.clone();
-        self.workers.spawn(async move {
+        self.producers.spawn(async move {
             let mut after = None;
+            let mut reported = false;
+            let mut retry = None;
             loop {
                 if owner.stop.is_cancelled() {
                     return;
                 }
-                let sessions = match owner
-                    .store
-                    .pending_session_retirements(after.as_deref())
-                    .await
-                {
-                    Ok(sessions) => sessions,
-                    Err(error) => {
+                match owner.recover_removed_sessions_pages(&mut after).await {
+                    Ok(()) => return,
+                    Err(error) if !RetirementFailure::store_is_retryable(&error) => {
                         tracing::error!(%error, "Session retirement recovery is unavailable");
                         return;
                     }
-                };
-                if sessions.is_empty() {
-                    return;
-                }
-                for session in &sessions {
-                    if owner.owns(session) {
-                        owner.finish_removed_session(
-                            session.clone(),
-                            &tokio::runtime::Handle::current(),
-                        );
+                    Err(error) => {
+                        if reported {
+                            tracing::debug!(
+                                %error,
+                                "Session retirement recovery is unavailable; retrying"
+                            );
+                        } else {
+                            tracing::warn!(
+                                %error,
+                                "Session retirement recovery is unavailable; retrying"
+                            );
+                            reported = true;
+                        }
+                        let next = Retry::after_failure(retry, Instant::now());
+                        retry = Some(next);
+                        tokio::select! {
+                            _ = owner.stop.cancelled() => return,
+                            _ = tokio::time::sleep_until(next.at()) => {}
+                        }
                     }
                 }
-                after = sessions.last().cloned();
             }
         });
+    }
+    async fn recover_removed_sessions_pages(
+        self: &Arc<Self>,
+        after: &mut Option<String>,
+    ) -> Result<(), StoreError> {
+        let runtime = tokio::runtime::Handle::current();
+        loop {
+            if self.stop.is_cancelled() {
+                return Ok(());
+            }
+            let sessions = self
+                .store
+                .pending_session_retirements(after.as_deref())
+                .await?;
+            if sessions.is_empty() {
+                return Ok(());
+            }
+            for session in &sessions {
+                if self.owns(session) {
+                    self.finish_removed_session(session.clone(), &runtime);
+                }
+            }
+            *after = sessions.last().cloned();
+        }
     }
     pub(super) async fn reconcile_removed_goals(&self) -> Result<(), String> {
         let sessions = {
@@ -453,4 +786,103 @@ fn session_change_error(error: StoreError) -> Result<NativeMutation<SessionChang
         }
         error => return Err(format!("agent_session_change_unknown: {error}")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::{ErrorCode, ffi};
+
+    fn sqlite(code: ErrorCode) -> StoreError {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            ffi::Error {
+                code,
+                extended_code: 0,
+            },
+            None,
+        ))
+    }
+
+    #[test]
+    fn retirement_failure_retries_only_transient_store_errors() {
+        for error in [
+            StoreError::WriterBusy,
+            StoreError::SessionBusy,
+            StoreError::ConnectionClosed,
+            StoreError::OperationUnknown,
+            StoreError::Io(std::io::Error::other("interrupted")),
+            sqlite(ErrorCode::DatabaseBusy),
+            sqlite(ErrorCode::DatabaseLocked),
+            sqlite(ErrorCode::OperationInterrupted),
+            sqlite(ErrorCode::SystemIoFailure),
+            sqlite(ErrorCode::DiskFull),
+            sqlite(ErrorCode::CannotOpen),
+        ] {
+            assert!(RetirementFailure::store_is_retryable(&error), "{error:?}");
+        }
+        for error in [
+            StoreError::UnsupportedDatabase,
+            StoreError::SessionNotFound,
+            StoreError::SessionRetired,
+            StoreError::InvalidTransition("foreign".into()),
+            StoreError::Poisoned,
+            StoreError::Migration("failed".into()),
+            StoreError::Initialization,
+            sqlite(ErrorCode::DatabaseCorrupt),
+            sqlite(ErrorCode::NotADatabase),
+        ] {
+            assert!(!RetirementFailure::store_is_retryable(&error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn retirement_failure_classifies_wrapped_causes() {
+        for error in [
+            StoreError::Shared(Arc::new(sqlite(ErrorCode::DatabaseBusy))),
+            StoreError::StatementRejected {
+                diagnostic: "write rejected".into(),
+                cause: Arc::new(sqlite(ErrorCode::DatabaseBusy)),
+            },
+            StoreError::RollbackFailed {
+                cause: Arc::new(sqlite(ErrorCode::DatabaseBusy)),
+                cleanup: rusqlite::Error::InvalidQuery,
+            },
+            StoreError::CompletionUnresolved {
+                cause: Arc::new(sqlite(ErrorCode::DatabaseBusy)),
+            },
+        ] {
+            assert!(RetirementFailure::store_is_retryable(&error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn retirement_slots_observe_a_rerun_before_releasing() {
+        let slots = RetirementSlots::default();
+        let first = slots
+            .reserve("session")
+            .expect("first request owns the slot");
+        assert!(slots.reserve("session").is_none(), "duplicate coalesces");
+        assert_eq!(slots.settle("session", &first.token), SlotSettlement::Rerun);
+        assert_eq!(
+            slots.settle("session", &first.token),
+            SlotSettlement::Released
+        );
+
+        let second = slots.reserve("session").expect("fresh reservation");
+        assert!(!Arc::ptr_eq(&first.token, &second.token));
+        slots.release("session", &first.token);
+        assert!(
+            slots.reserve("session").is_none(),
+            "an old task must not release the new slot"
+        );
+        assert_eq!(
+            slots.settle("session", &second.token),
+            SlotSettlement::Rerun
+        );
+        assert_eq!(
+            slots.settle("session", &second.token),
+            SlotSettlement::Released
+        );
+        assert!(slots.reserve("session").is_some());
+    }
 }
